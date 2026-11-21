@@ -1,56 +1,170 @@
-import { useState, useEffect, useCallback } from 'react';
-import { BadgeItem, PROFILE_DATA } from '../data/portfolioData';
 
-const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 Hours
+import { useState, useEffect, useCallback, useRef } from 'react';
+import type { BadgeItem } from '../data/portfolioData';
+import { PROFILE_DATA } from '../data/portfolioData';
+
+const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+type SyncStatus = 'idle' | 'success' | 'error';
+
+type BadgesApiResponse = {
+  status: 'success' | 'fallback' | 'error';
+  badges: BadgeItem[];
+  lastSyncTime: number;
+  nextSyncTime: number;
+};
+
+function isBadgeItem(value: unknown): value is BadgeItem {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const entry = value as Record<string, unknown>;
+
+  return (
+    typeof entry.id === 'string' &&
+    typeof entry.title === 'string' &&
+    typeof entry.issuer === 'string' &&
+    typeof entry.category === 'string' &&
+    typeof entry.date === 'string' &&
+    typeof entry.badgeImage === 'string' &&
+    typeof entry.description === 'string' &&
+    Array.isArray(entry.keySkills) &&
+    entry.keySkills.every(
+      (skill: unknown) => typeof skill === 'string',
+    ) &&
+    typeof entry.highlight === 'boolean'
+  );
+}
+
+function isBadgesApiResponse(
+  value: unknown,
+): value is BadgesApiResponse {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const body = value as Record<string, unknown>;
+
+  return (
+    (
+      body.status === 'success' ||
+      body.status === 'fallback' ||
+      body.status === 'error'
+    ) &&
+    Array.isArray(body.badges) &&
+    body.badges.every(isBadgeItem) &&
+    typeof body.lastSyncTime === 'number' &&
+    typeof body.nextSyncTime === 'number'
+  );
+}
 
 export function useCredlySync() {
-  const [badges, setBadges] = useState<BadgeItem[]>(PROFILE_DATA.badges);
-  const [lastSyncTime, setLastSyncTime] = useState<number>(Date.now());
-  const [nextSyncTime, setNextSyncTime] = useState<number>(Date.now() + SYNC_INTERVAL_MS);
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
-  const [syncStatus, setSyncStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [badges, setBadges] = useState<BadgeItem[]>(
+    PROFILE_DATA.badges,
+  );
 
-  // Fetch badges from server proxy
-  const fetchBadges = useCallback(async (force = false) => {
-    setIsSyncing(true);
-    try {
-      const url = force ? '/api/badges?force=true' : '/api/badges';
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.badges && Array.isArray(data.badges) && data.badges.length > 0) {
-          setBadges(data.badges);
-          setLastSyncTime(data.lastSyncTime || Date.now());
-          setNextSyncTime(data.nextSyncTime || Date.now() + SYNC_INTERVAL_MS);
-          setSyncStatus(data.status === 'success' ? 'success' : 'error');
+  const [lastSyncTime, setLastSyncTime] = useState<number>(0);
+  const [nextSyncTime, setNextSyncTime] = useState<number>(0);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const [syncStatus, setSyncStatus] =
+    useState<SyncStatus>('idle');
+
+  const requestController = useRef<AbortController | null>(null);
+
+  const fetchBadges = useCallback(
+    async (force = false): Promise<void> => {
+      // Cancel previous unfinished request.
+      requestController.current?.abort();
+
+      const controller = new AbortController();
+      requestController.current = controller;
+
+      setIsSyncing(true);
+
+      try {
+        const response = await fetch(
+          force ? '/api/badges?force=true' : '/api/badges',
+          {
+            signal: controller.signal,
+            headers: {
+              Accept: 'application/json',
+            },
+          },
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `Badge API returned HTTP ${response.status}`,
+          );
         }
-      } else {
+
+        const payload: unknown = await response.json();
+
+        if (!isBadgesApiResponse(payload)) {
+          throw new Error(
+            'Badge API returned an invalid payload',
+          );
+        }
+
+        if (payload.badges.length > 0) {
+          setBadges(payload.badges);
+        }
+
+        setLastSyncTime(payload.lastSyncTime);
+        setNextSyncTime(payload.nextSyncTime);
+
+        setSyncStatus(
+          payload.status === 'success'
+            ? 'success'
+            : 'error',
+        );
+      } catch (error: unknown) {
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Unknown badge synchronization error';
+
+        console.warn(
+          '[Credly Client] Keeping current badges:',
+          message,
+        );
+
         setSyncStatus('error');
+      } finally {
+        if (requestController.current === controller) {
+          requestController.current = null;
+          setIsSyncing(false);
+        }
       }
-    } catch (err) {
-      console.warn('[Credly Client] Could not fetch live badges, using cached/baseline:', err);
-      setSyncStatus('error');
-    } finally {
-      setIsSyncing(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
-  // Initial fetch on mount + check if 24 hours have elapsed
   useEffect(() => {
-    fetchBadges(false);
+    void fetchBadges();
 
-    // 24-hour interval timer
+    // Normal refresh respects the backend cache.
+    // Forced refresh is reserved for explicit requests.
     const interval = setInterval(() => {
-      console.log('[Credly Client] 24-hour sync interval reached. Triggering live check...');
-      fetchBadges(true);
+      void fetchBadges();
     }, SYNC_INTERVAL_MS);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      requestController.current?.abort();
+    };
   }, [fetchBadges]);
 
-  const syncNow = useCallback(() => {
-    return fetchBadges(true);
-  }, [fetchBadges]);
+  const syncNow = useCallback(
+    () => fetchBadges(true),
+    [fetchBadges],
+  );
 
   return {
     badges,

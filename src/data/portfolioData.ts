@@ -1,7 +1,7 @@
 export interface BadgeItem {
   id: string;
   title: string;
-  issuer: 'Google Cloud' | 'MongoDB' | 'FreeAcademy AI' | 'Claude Academy';
+  issuer: string;
   category:
     | 'AI & Generative Models'
     | 'Database Architecture'
